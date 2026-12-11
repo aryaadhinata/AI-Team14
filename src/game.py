@@ -11,7 +11,8 @@ Kontrol:
     - 2             : algoritma UCS
     - H             : ganti heuristik A* (manhattan/euclidean/chebyshev/octile)
     - G             : nyala/mati gerak diagonal (8 arah)
-    - E             : mode DEBUG — tampilkan node yang dieksplorasi + jalur pemain -> musuh
+    - I             : buka/tutup pop up debug (dashboard); layar bersih bila ditutup
+    - E             : mode PLANNER (butuh pop up I terbuka) — node yang dieksplorasi + jalur pemain -> musuh
     - TAB           : pilih target debug: SEMUA musuh -> musuh 1 -> musuh 2 -> ... (tiap musuh beda warna)
     - L             : ganti angka di petak saat debug (urutan / g / h / f / panah / mati)
     - F             : layar penuh / jendela
@@ -59,8 +60,9 @@ BUSH_PATCH_COUNT = (4, 6)   # jumlah lingkaran semak per peta (min, maks)
 BUSH_RADIUS = (2.0, 3.0)    # jari-jari tiap lingkaran semak (dalam petak)
 
 MAP_W, MAP_H = COLS * CELL, ROWS * CELL
-PANEL_W = 340                                # lebar dashboard di sisi kanan peta
-SCREEN_W, SCREEN_H = MAP_W + PANEL_W, MAP_H
+PANEL_W = 340                                # lebar dashboard (pop up) di sisi kanan peta
+SCREEN_W, SCREEN_H = MAP_W + PANEL_W, MAP_H  # ukuran jendela saat dashboard tampil (debug nyala)
+CLEAN_W = MAP_W                              # ukuran jendela saat dashboard tersembunyi (layar bersih)
 FPS = 60
 CHAR_H = int(CELL * 1.2)  # tinggi render karakter (px) — sprite TX_Player.png diskalakan ke tinggi ini
 # Debug: isi angka di tiap petak (ganti dengan tombol L) & warna node yang di-expand
@@ -532,7 +534,17 @@ class Game:
     def __init__(self):
         pygame.init()
         pygame.display.set_caption("Kejar-Kejaran di Desa — A* vs UCS (Pygame)")
-        self.screen = pygame.display.set_mode((SCREEN_W, SCREEN_H))
+        self.fullscreen = False
+        self.debug_mode = False      # overlay planner/pathfinding (node di-expand + jalur), tombol E
+        self.show_panel = False      # pop up dashboard (debug biasa), tombol I
+        # Transisi halus: semua digambar ke kanvas lebar penuh, lalu dipotong sesuai lebar jendela saat ini.
+        self.panel_p = 0.0           # progres pop up 0..1 (menuju 1 bila show_panel)
+        self.dbg_fade = 0.0          # progres fade overlay planner 0..1 (menuju 1 bila debug_mode)
+        self.view_x = 0              # geser tampilan (mode layar penuh: peta dipusatkan)
+        self._win_w = CLEAN_W
+        self.canvas = pygame.Surface((SCREEN_W, SCREEN_H))
+        self.screen = self.canvas
+        self.window = pygame.display.set_mode((CLEAN_W, SCREEN_H))
         self.clock = pygame.time.Clock()
         self.font = pygame.font.SysFont("consolas", 16)
         self.font_small = pygame.font.SysFont("consolas", 13)
@@ -1575,12 +1587,15 @@ class Game:
         """Mode debug: peta diredupkan lalu ditimpa lapisan debug (node di-expand,
         frontier, jalur, angka). Digambar SETELAH dekor supaya semak/pohon tidak
         menutupi node."""
-        if not self.debug_mode or not self.search_results:
+        if self.dbg_fade <= 0.01 or not self.search_results:
             return
         key = (self._search_key, self.label_mode, self.debug_target)
         if self._dbg_key != key:
             self._dbg_layer = self._build_debug_layer()
             self._dbg_key = key
+        alpha = int(255 * self._ease(self.dbg_fade))   # fade in/out halus
+        self._dim_layer.set_alpha(alpha)
+        self._dbg_layer.set_alpha(alpha)
         self.screen.blit(self._dim_layer, (0, 0))
         self.screen.blit(self._dbg_layer, (0, 0))
 
@@ -1603,6 +1618,7 @@ class Game:
         if not self.debug_mode or not sel or not pygame.mouse.get_focused():
             return
         mx, my = pygame.mouse.get_pos()
+        mx -= self.view_x
         c, r = mx // CELL, my // CELL
         if not in_bounds(r, c):
             return
@@ -1686,7 +1702,7 @@ class Game:
         return y + 18
 
     def draw_hud(self):
-        """Dashboard di kanan peta, disusun dari atas ke bawah dalam kartu-kartu
+        """Pop up dashboard di kanan peta (tombol I), disusun dari atas ke bawah dalam kartu-kartu
         berjudul: pengaturan, hasil, perbandingan algoritma, legenda debug, kontrol."""
         TXT, DIM = (235, 244, 230), (150, 168, 145)
         GOOD, BAD, ACC = (130, 230, 150), (255, 140, 110), (255, 220, 110)
@@ -1817,10 +1833,10 @@ class Game:
         # --- kontrol ---
         y = self._card_title(x, y, "KONTROL")
         hints = [("WASD", "gerak"), ("Klik", "pindah"), ("1", "A*"), ("2", "UCS"), ("H", "heuristik"),
-                ("G", "diagonal"), ("E", "debug"), ("L", "label angka"), ("TAB", "target debug"),
+                ("G", "diagonal"), ("I", "popup debug"), ("E", "planner"), ("L", "label angka"), ("TAB", "target debug"),
                 ("SPACE", "lewati"), ("N", "peta baru"), ("R", "reset"), ("F", "layar penuh"),
                 ("O", "otomatis"), ("P", "local search"), ("C", "CSP"), ("X", "tutup panel"), ("K", "KB sungai"), ("J", "rencana"),
-                ("U", "planner"), ("ESC", "keluar")]
+                ("U", "ganti plan"), ("ESC", "keluar")]
         for i, (k, d) in enumerate(hints):
             hx, hy = x + (i % 2) * (W // 2), y + (i // 2) * 16
             self.screen.blit(self.font_bold.render(k, True, ACC), (hx, hy))
@@ -1921,11 +1937,12 @@ class Game:
         self.draw_decor_and_entities()
         self.draw_debug_overlay()
         self.draw_debug_tooltip()
-        self.draw_hud()
+        if self.panel_p > 0.001:
+            self.draw_hud()          # dashboard pop up hanya saat debug; selain itu layar bersih
         self.draw_river_badge()
         self.draw_opt_panel()
         self.draw_combat_overlay()
-        pygame.display.flip()
+        self.present()
 
     # ---------------- Input / loop ----------------
     def handle_key(self, key):
@@ -1959,8 +1976,16 @@ class Game:
             self.heuristic = HEURISTIC_NAMES[(i + 1) % len(HEURISTIC_NAMES)]
         elif key == pygame.K_g:
             self.diagonal = not self.diagonal
+        elif key == pygame.K_i:
+            self.show_panel = not self.show_panel
+            if not self.show_panel:
+                self.debug_mode = False  # tutup pop up -> mode planner ikut mati
+            self.apply_display()         # jendela melebar/menyempit mengikuti pop up
         elif key == pygame.K_e:
-            self.debug_mode = not self.debug_mode
+            if not self.show_panel:
+                self.show_toast("Buka debug dulu dengan tombol I, lalu tekan E untuk mode planner", duration=2.5)
+            else:
+                self.debug_mode = not self.debug_mode
         elif key == pygame.K_l:
             self.label_mode = (self.label_mode + 1) % len(LABEL_MODES)
         elif key == pygame.K_TAB:
@@ -1994,27 +2019,66 @@ class Game:
             pygame.quit()
             sys.exit(0)
 
+    @staticmethod
+    def _ease(p):
+        return p * p * (3 - 2 * p)   # smoothstep: pelan di awal dan akhir
+
+    def window_w(self):
+        """Lebar tampilan saat ini (animasi): peta saja -> peta + pop up."""
+        return CLEAN_W + round(PANEL_W * self._ease(self.panel_p))
+
+    def apply_display(self):
+        """Pasang mode layar. Mode jendela: lebar mengikuti animasi pop up.
+        Mode layar penuh: ukuran tetap selebar penuh, tampilan dipotong dan dipusatkan."""
+        w = SCREEN_W if self.fullscreen else self.window_w()
+        if self.fullscreen:
+            for flags in (pygame.FULLSCREEN | pygame.SCALED, pygame.FULLSCREEN, 0):
+                try:
+                    self.window = pygame.display.set_mode((w, SCREEN_H), flags)
+                    break
+                except pygame.error:
+                    continue
+            else:
+                self.fullscreen = False
+                w = self.window_w()
+                self.window = pygame.display.set_mode((w, SCREEN_H))
+        else:
+            self.window = pygame.display.set_mode((w, SCREEN_H))
+        self._win_w = w
+
+    def update_transitions(self, dt):
+        """Majukan animasi pop up (0.3 dtk) dan fade overlay planner (0.25 dtk)."""
+        tgt = 1.0 if self.show_panel else 0.0
+        step = dt / 0.30
+        self.panel_p = min(tgt, self.panel_p + step) if tgt > self.panel_p else max(tgt, self.panel_p - step)
+        tgt = 1.0 if self.debug_mode else 0.0
+        step = dt / 0.25
+        self.dbg_fade = min(tgt, self.dbg_fade + step) if tgt > self.dbg_fade else max(tgt, self.dbg_fade - step)
+        if not self.fullscreen and self._win_w != self.window_w():
+            self.apply_display()
+
+    def present(self):
+        """Tampilkan kanvas ke jendela (dipotong sesuai lebar animasi)."""
+        cur_w = self.window_w()
+        if self.fullscreen:
+            self.view_x = (SCREEN_W - cur_w) // 2
+            self.window.fill((0, 0, 0))
+            self.window.blit(self.canvas, (self.view_x, 0), area=(0, 0, cur_w, SCREEN_H))
+        else:
+            self.view_x = 0
+            self.window.blit(self.canvas, (0, 0), area=(0, 0, self._win_w, SCREEN_H))
+        pygame.display.flip()
+
     def toggle_fullscreen(self):
         self.fullscreen = not self.fullscreen
-        if not self.fullscreen:
-            self.screen = pygame.display.set_mode((SCREEN_W, SCREEN_H))
-            return
-        # coba mode fullscreen yang otomatis diskalakan; kalau driver/GPU tidak
-        # mendukung SCALED (mis. tanpa akselerasi renderer), turun ke FULLSCREEN
-        # biasa, lalu ke mode jendela kalau tetap gagal.
-        for flags in (pygame.FULLSCREEN | pygame.SCALED, pygame.FULLSCREEN, 0):
-            try:
-                self.screen = pygame.display.set_mode((SCREEN_W, SCREEN_H), flags)
-                return
-            except pygame.error:
-                continue
-        self.fullscreen = False
+        self.apply_display()
 
     def handle_click(self, pos):
         if self.in_combat:
             return
         x, y = pos
-        if y >= ROWS * CELL:
+        x -= self.view_x
+        if x < 0 or y >= ROWS * CELL:
             return
         c, r = x // CELL, y // CELL
         if in_bounds(r, c):
@@ -2032,6 +2096,7 @@ class Game:
                 elif event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
                     self.handle_click(event.pos)
 
+            self.update_transitions(dt)
             self._poll_combat(dt)
             self._poll_auto_mode(dt)
             self.check_enemy_contact()

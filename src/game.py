@@ -29,6 +29,8 @@ Kontrol:
     - K             : panel KB sungai (aturan FOL/CNF + hasil ASK)
     - J             : panel rencana: PDDL vs A* vs MEU (MDP) ke musuh target
     - U             : ganti planner Mode Otomatis (PDDL -> A* -> MEU)
+    - M             : ganti mode musuh (Independen A* -> Centralized Orchestrator -> Hybrid Negosiasi)
+    - B             : panel Papan Pesan Multi-Agent (metrik + pesan terakhir)
     - ESC           : keluar
 """
 
@@ -46,6 +48,7 @@ import pygame
 import pertarungan as combat  # logika pertarungan giliran (minimax/alpha-beta/dll)
 import optimasi                  # banyak musuh: Local Search (Hill Climbing/SA) & CSP (backtracking)
 import sungai                    # sungai dinamis: KB FOL/CNF (TELL/ASK), planner PDDL, MDP/MEU
+import mas                       # multi-agent musuh: Orchestrator + negosiasi sungai (Opsi D)
 
 # ---------------------------------------------------------------------------
 # Konfigurasi dasar
@@ -332,8 +335,9 @@ HEURISTICS = {
 }
 
 
-def search(grid, start, goal, diagonal, heuristic_fn):
-    """A* generik; UCS = A* dengan heuristik nol. Selain jalur, hasilnya memuat
+def search(grid, start, goal, diagonal, heuristic_fn, blocked=None):
+    """A* generik; UCS = A* dengan heuristik nol. `blocked` (opsional) = himpunan sel yang tidak
+    boleh dilewati (dipakai multi-agent untuk komitmen "memutar"); start/goal tidak pernah diblokir. Selain jalur, hasilnya memuat
     data debug: 'visited' (node yang di-expand, berurutan), 'frontier' (open list
     yang belum di-expand) dan 'info' {node: (urutan, g, h, induk)}."""
     t0 = time.perf_counter()
@@ -386,7 +390,7 @@ def search(grid, start, goal, diagonal, heuristic_fn):
 
         for nr, nc in neighbors_of(grid, *current, diagonal):
             nb = (nr, nc)
-            if nb in closed:
+            if nb in closed or (blocked and nb in blocked and nb != goal):
                 continue
             g2 = g_score[current] + move_cost(grid, current[0], current[1], nr, nc)
             if nb not in g_score or g2 < g_score[nb] - 1e-9:
@@ -603,6 +607,7 @@ class Game:
         self.auto_force = False      # True = rem prediksi-kalah Mode Otomatis dilewati (tekan O lagi)
         self.river = None            # sungai.RiverWorld (KB + waktu + pasang), dibuat di new_map()
         self.planner = PLANNERS[0]   # planner rute Mode Otomatis: PDDL | A* | MEU (tombol U)
+        self.mas = mas.MultiAgentSystem(mas.INDEPENDENT)   # perilaku kolektif musuh (tombol M), lihat mas.py
         self._auto_key = self._mdp_key = self._mdp = None
         
         # arah hadap & animasi
@@ -622,6 +627,7 @@ class Game:
         global RIVER
         self.grid, self.passable = generate_map()
         self.river = RIVER = sungai.RiverWorld(self.grid, seed=random.randrange(1 << 30))
+        self.mas.reset()             # papan pesan, komitmen & metrik MAS berlaku per peta
         self._auto_key = self._mdp_key = None
         self.player = nearest_passable_cell(self.passable, *FIXED_PLAYER_SPAWN)
         self.player_stats = optimasi.DEFAULT_PLAYER_STATS
@@ -811,6 +817,7 @@ class Game:
         for _ in range(n):
             if self.in_combat:
                 break
+            self.mas.plan_turn(self._mas_views(), self._mas_env())   # koordinasi musuh (no-op di mode Independen)
             for e in self.enemies:
                 if e["alive"]:
                     self._step_single_enemy(e)
@@ -819,6 +826,30 @@ class Game:
 
     def _neighbors_fn(self):
         return lambda r, c: neighbors_of(self.grid, r, c, self.diagonal)
+
+    # ---------------- Multi-Agent musuh (mas.py): Orchestrator + negosiasi sungai ----------------
+    def _mas_views(self):
+        return [mas.AgentView(e["idx"], optimasi.ENEMY_ROSTER[e["idx"]].name, e["pos"], e.get("wait", 0))
+                for e in self.enemies if e["alive"]]
+
+    def _mas_env(self):
+        def plan(start, goal, blocked=frozenset()):
+            res = search(self.grid, start, goal, self.diagonal, self.current_heuristic_fn(), blocked=blocked)
+            return res["path"], res["cost"]
+        wood = self.river.kb.wood
+        return mas.Env(plan=plan,
+                       turn_cost=lambda cell: self.turn_cost(cell[0], cell[1]),
+                       wood_state=lambda cell: self.river.kb.wood_state(cell[0], cell[1], self.river.t) if cell in wood else None,
+                       now=lambda: self.river.t,
+                       goal=lambda: self.player)
+
+    def cycle_mas_mode(self):
+        self.mas.cycle_mode()
+        self.show_toast(f"Musuh: {mas.MODE_LABELS[self.mas.mode]}", duration=2.0)
+
+    def show_mas_board(self):
+        """Tombol B: metrik MAS + pesan terakhir di Shared Message Board."""
+        self.last_search_info = {"title": "MULTI-AGENT · PAPAN PESAN (Modul 10 & 11)", "lines": self.mas.summary_lines()}
 
     def _cost_hyp(self, r, c, high):
         """Biaya sel jika pasang = high (dipakai MDP). Non-sungai: semak 3 / lainnya 1."""
@@ -939,13 +970,15 @@ class Game:
         w = self.river
         fl, sk = w.wood_counts()
         high = w.high
-        box = pygame.Surface((236, 40), pygame.SRCALPHA)
+        box = pygame.Surface((236, 56), pygame.SRCALPHA)
         box.fill((22, 34, 26, 215))
         self.screen.blit(box, (12, 12))
-        pygame.draw.rect(self.screen, (44, 61, 47), (12, 12, 236, 40), 2)
+        pygame.draw.rect(self.screen, (44, 61, 47), (12, 12, 236, 56), 2)
         col = (120, 190, 240) if high else (215, 195, 140)
         self.screen.blit(self.font_small.render(f"Pasang: {'TINGGI' if high else 'RENDAH'}   t={w.t}", True, col), (20, 16))
         self.screen.blit(self.font_tiny.render(f"Planner: {self.planner} · kayu {fl} apung / {sk} tenggelam", True, (200, 215, 195)), (20, 34))
+        mt = self.mas.metrics
+        self.screen.blit(self.font_tiny.render(f"Musuh [M]: {mas.MODE_SHORT[self.mas.mode]} · jebakan kayu {mt.sunk_entries}", True, (255, 220, 110)), (20, 49))
 
     def _draw_river_tile(self, x, y, r, c, tile):
         """Gambar tile sungai ORGANIK: sudut membulat di tepi darat, warna air bertingkat menurut
@@ -1286,7 +1319,10 @@ class Game:
         if e.get("wait", 0) > 0:
             e["wait"] -= 1
             return
-        res = search(self.grid, e["pos"], self.player, self.diagonal, self.current_heuristic_fn())
+        blocked = self.mas.blocked_for(e["idx"])      # komitmen "memutar" hasil Orchestrator / negosiasi
+        res = search(self.grid, e["pos"], self.player, self.diagonal, self.current_heuristic_fn(), blocked=blocked)
+        if not res["path"] and blocked:               # tak ada jalan memutar -> fallback ke A* biasa
+            res = search(self.grid, e["pos"], self.player, self.diagonal, self.current_heuristic_fn())
         path = res["path"] or [e["pos"]]
         if len(path) <= 1:
             return
@@ -1299,6 +1335,7 @@ class Game:
         e["pos"] = nxt
         e["last_move"] = time.perf_counter()
         e["wait"] = self.turn_cost(nxt[0], nxt[1]) - 1
+        self.mas.note_move(e["idx"], self.grid[nxt[0]][nxt[1]] == WOOD, e["wait"] + 1)   # metrik jebakan kayu
         self.river_on_enter(nxt[0], nxt[1])
 
     def _poll_auto_mode(self, dt):
@@ -2007,6 +2044,10 @@ class Game:
             self.show_river_plan()
         elif key == pygame.K_u:
             self.cycle_planner()
+        elif key == pygame.K_m:
+            self.cycle_mas_mode()
+        elif key == pygame.K_b:
+            self.show_mas_board()
         elif key == pygame.K_f:
             self.toggle_fullscreen()
         elif key == pygame.K_SPACE:

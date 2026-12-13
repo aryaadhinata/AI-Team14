@@ -11,6 +11,7 @@ Game 2D berbasis **pygame** untuk tugas mata kuliah Kecerdasan Buatan. Pemain me
 | Representasi pengetahuan | Knowledge Base FOL/CNF dengan TELL/ASK | `sungai.py` |
 | Perencanaan | PDDL (A\* atas ruang state STRIPS) | `sungai.py` |
 | Keputusan di bawah ketidakpastian | MDP / MEU (value iteration) | `sungai.py` |
+| Multi-agent | Orchestrator + negosiasi antar-musuh lewat Shared Message Board (+ antarmuka LLM opsional) | `mas.py` |
 
 ## Daftar Isi
 
@@ -79,6 +80,8 @@ Folder `src/assets/` harus tetap berada di samping `src/game.py`.
 | K | Panel KB sungai: aturan FOL/CNF dan hasil ASK |
 | J | Panel rencana: PDDL vs A\* vs MEU ke musuh target |
 | U | Ganti planner Mode Otomatis (PDDL → A\* → MEU) |
+| M | Ganti mode musuh: Independen (A\*) → Centralized (Orchestrator) → Hybrid (Negosiasi) |
+| B | Papan Pesan Multi-Agent: metrik dan pesan terakhir |
 | X | Tutup panel hasil P / C |
 
 **Saat duel:** **1** Attack · **2** Defend · **3** Heal · **4** Parry · **ESC** keluar. Tombol lain diabaikan selama duel.
@@ -95,6 +98,7 @@ Folder `src/assets/` harus tetap berada di samping `src/game.py`.
 - **CSP di gameplay:** musuh terkunci selama power pemain masih terlalu rendah.
 - **Local Search:** tombol P membandingkan Hill Climbing, Simulated Annealing, brute-force, dan greedy.
 - **Sungai dinamis** dengan KB FOL/CNF, perencana PDDL, dan MDP/MEU.
+- **Multi-agent musuh (M):** tiga mode perilaku musuh yang bisa dibandingkan langsung. Lihat [Multi-agent musuh](#multi-agent-musuh-maspy).
 - **Mode Otomatis (O):** pemain mengejar musuh tidak terkunci yang paling mudah, dan berhenti bila duel diprediksi kalah.
 
 ## Detail Modul AI
@@ -151,6 +155,25 @@ Modul ini bisa diuji tanpa pygame.
 - **Replanning:** saat biaya berubah (pasang berganti, kayu diinjak atau tenggelam), rute otomatis dihitung ulang.
 - **MDP / MEU:** pasang berantai Markov (rendah→tinggi 0.20, tinggi→rendah 0.30), γ = 0.97, dihitung dengan value iteration dan dijalankan sebagai kebijakan closed-loop.
 
+### Multi-agent musuh (`mas.py`)
+
+Modul ini bisa diuji tanpa pygame. Tekan **M** untuk ganti mode, **B** untuk melihat papan pesan.
+
+| Mode | Cara kerja |
+|---|---|
+| **Independen** | Tiap musuh menjalankan A\* sendiri (perilaku asli game). |
+| **Centralized** | Orchestrator melihat semua musuh. Bila dua musuh akan menginjak kayu yang sama dalam jendela tenggelam (5 turn), yang tiba lebih awal menyeberang dulu dan yang lain **wajib** memutar. Satu arah, tanpa pesan balasan. |
+| **Hybrid** | Orchestrator memberi instruksi umum (urutan prioritas). Dua musuh yang bertabrakan **bernegosiasi** lewat Shared Message Board: `CLAIM` → `PROPOSE` → `ACCEPT` atau `COUNTER` → `ACCEPT`/`REJECT` → `COMMIT`. Mereka membandingkan biaya memutar lewat batu dengan biaya terjebak kayu tenggelam (+4), lalu memilih siapa menyeberang duluan. |
+
+Pengaman risiko: maksimal **2 putaran**, anggaran waktu 50 ms per turn, maksimal 3 negosiasi per turn, komitmen kedaluwarsa otomatis, dan **fallback ke A\* biasa** bila negosiasi gagal atau backend terlambat.
+
+Backend negosiasi default adalah `RuleBackend` (deterministik, offline). `LLMBackend(complete, timeout_s)` menerima fungsi `complete(prompt) -> str` buatan sendiri. Respons terlambat, bukan JSON, atau tidak valid memicu fallback; setelah 3 kegagalan beruntun backend LLM dimatikan otomatis.
+
+```python
+import mas
+game.mas.backend = mas.LLMBackend(lambda prompt: my_model(prompt), timeout_s=0.5)   # opsional
+```
+
 ### Mode Otomatis (O)
 
 Pemain berjalan ke musuh tidak terkunci dengan `power` terkecil, dihitung ulang tiap langkah dan tiap kemenangan (greedy). **Rem:** bila duel melawan musuh itu diprediksi kalah, mode berhenti dan menampilkan pesan. Menekan **O** lagi melanjutkan, dan menekan WASD membatalkan.
@@ -165,23 +188,28 @@ Pemain berjalan ke musuh tidak terkunci dengan `power` terkecil, dihitung ulang 
 │   ├── pertarungan.py       duel bergiliran: Minimax, Alpha-Beta, Early Stop, Expectimax
 │   ├── optimasi.py          5 musuh + reward; Local Search (Hill Climbing, SA) dan CSP (backtracking+MRV+LCV+AC-3)
 │   ├── sungai.py            sungai dinamis: KB FOL/CNF (TELL/ASK), planner PDDL, MDP/MEU
+│   ├── mas.py               multi-agent musuh: Orchestrator, negosiasi sungai, Shared Message Board, antarmuka LLM
 │   ├── run_experiments.py   eksperimen pertarungan yang dipakai laporan
+│   ├── run_mas_experiments.py  eksperimen Independen vs Centralized vs Hybrid
 │   └── assets/              sprite dan tileset (harus di samping game.py)
 ├── report/
 │   ├── LAPORAN_PERTARUNGAN.md
 │   ├── LAPORAN_OPTIMASI.md
-│   └── LAPORAN_SUNGAI.md
+│   ├── LAPORAN_SUNGAI.md
+│   └── LAPORAN_MAS.md
 └── tests/
     ├── test_ai.py           12 tes: pertarungan, optimasi, CSP
     ├── test_sungai.py       23 tes: sungai, KB, PDDL, MDP
+    ├── test_mas.py          22 tes: konflik kayu, negosiasi, Orchestrator, LLM timeout/fallback, integrasi game
     └── test_turn.py         9 tes: sistem turn di level game
 ```
 
 ## Tes dan Eksperimen
 
 ```bash
-python -m unittest discover -s tests -v     # 44 tes otomatis (±1 detik)
+python -m unittest discover -s tests -v     # 66 tes otomatis (±2 detik)
 python src/run_experiments.py               # eksperimen pertarungan untuk laporan
+python src/run_mas_experiments.py           # Independen vs Centralized vs Hybrid (±35 detik)
 ```
 
 Ringkasan hasil (angka lengkap ada di laporan).
@@ -193,6 +221,7 @@ Ringkasan hasil (angka lengkap ada di laporan).
 - **CSP:** margin 0.5 dan 0.8 punya solusi, margin ≥ 1.0 tidak (ditolak sebelum backtracking dimulai).
 - **PDDL vs A\*:** biaya rencana sama di 80/80 peta uji.
 - **MEU vs A\*:** biaya rata-rata 19.52 vs 19.96 (N=300 peta), selisih kecil (±2.2%) tetapi signifikan.
+- **Multi-agent (80 peta, skenario musuh di seberang sungai):** koordinasi mempercepat kedatangan rata-rata ±0.8 turn dan menurunkan jebakan kayu tenggelam 0.65 → ~0.2 per peta. Hybrid **tidak** terbukti lebih baik dari Centralized (selisih +0.05 ± 0.09), tetapi memakai ±3× lebih banyak pesan.
 
 ## Laporan
 
@@ -201,6 +230,7 @@ Ringkasan hasil (angka lengkap ada di laporan).
 | [`report/LAPORAN_PERTARUNGAN.md`](report/LAPORAN_PERTARUNGAN.md) | Definisi formal state/aksi/utility, algoritma, perbandingan eval function, urutan aksi, dan kedalaman |
 | [`report/LAPORAN_OPTIMASI.md`](report/LAPORAN_OPTIMASI.md) | Roster musuh, Local Search, CSP, kunci musuh, dan integrasi ke game |
 | [`report/LAPORAN_SUNGAI.md`](report/LAPORAN_SUNGAI.md) | Sungai dan sistem turn, KB FOL/CNF, PDDL, MDP/MEU, dan batasan |
+| [`report/LAPORAN_MAS.md`](report/LAPORAN_MAS.md) | Rancangan Orchestrator, protokol negosiasi, eksperimen tiga mode, dan batasan |
 
 ## Anggota
 

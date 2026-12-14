@@ -12,6 +12,7 @@ main_llm.py - jalankan game dengan backend negosiasi musuh berbasis LLM (Claude)
     python src/main_llm.py --backend rule           # RuleBackend bawaan (tanpa LLM)
     python src/main_llm.py --model claude-sonnet-5-5 --timeout 4
     python src/main_llm.py --backend gemini --model gemini-3.5-flash-lite
+    python src/main_llm.py --backend gemini --rpm 30
     python src/main_llm.py --backend gemini --timeout 10 --demo   # semua musuh di seberang sungai: negosiasi cepat terpicu
     python src/main_llm.py --backend gemini --trace bukti.jsonl   # simpan prompt + jawaban mentah tiap panggilan
     python src/main_llm.py --backend gemini --style "tulis alasan dalam bahasa Inggris, awali dengan kata AHOY"
@@ -163,6 +164,8 @@ def build_backend(args):
         complete = make_claude_complete(args.model or DEFAULT_MODELS["claude"], args.timeout)
     if args.backend != "rule" and (not args.quiet or args.trace):
         complete = logged(complete, args.backend, args.trace, verbose=not args.quiet)
+    if args.backend in ("claude", "gemini") and args.rpm > 0:
+        complete = mas.rate_limited(complete, mas.RateLimiter(args.rpm))
     return mas.LLMBackend(complete, timeout_s=args.timeout, max_failures=args.max_failures)
 
 
@@ -188,6 +191,8 @@ def main():
                     help="nama model; bawaan: %s (pilih model yang cepat; nama model bisa berubah)" % DEFAULT_MODELS)
     ap.add_argument("--timeout", type=float, default=3.0, help="detik; lewat ini = fallback ke A*")
     ap.add_argument("--max-failures", type=int, default=3, help="gagal beruntun sebelum LLM dimatikan")
+    ap.add_argument("--rpm", type=int, default=15,
+                    help="batas permintaan/menit ke API (0 = tanpa pembatas); tiap negosiasi mencadangkan 3 permintaan")
     ap.add_argument("--mode", choices=mas.MODES, default=mas.HYBRID, help="mode musuh awal")
     ap.add_argument("--check", action="store_true", help="uji satu panggilan lalu keluar")
     ap.add_argument("--demo", action="store_true",
@@ -213,7 +218,9 @@ def main():
         enable_demo(g)
         print("DEMO: musuh di seberang sungai. Diam di sisi kiri dan tekan SPACE berulang kali untuk "
               "melewati turn; tekan B untuk papan pesan, N untuk peta baru.")
-    print("Backend negosiasi: %s | mode musuh: %s" % (backend.name, mas.MODE_LABELS[g.mas.mode]))
+    print("Backend negosiasi: %s | mode musuh: %s | batas laju: %s" % (
+        backend.name, mas.MODE_LABELS[g.mas.mode],
+        "%d permintaan/menit" % args.rpm if args.backend in ("claude", "gemini") and args.rpm > 0 else "tidak ada"))
     g.run()
 
 

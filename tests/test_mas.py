@@ -268,6 +268,128 @@ class TestLLMBackend(unittest.TestCase):
         self.assertEqual(s.metrics.agreements, 1)
 
 
+# Teks error Gemini dengan kuota habis.
+ERR_429 = ("429 RESOURCE_EXHAUSTED. {'error': {'code': 429, 'message': 'Quota exceeded. "
+           "Please retry in 55.528384318s.', 'status': 'RESOURCE_EXHAUSTED', "
+           "'details': [{'retryDelay': '55s'}]}}")
+
+
+class FakeClock:
+    def __init__(self):
+        self.t = 1000.0
+
+    def __call__(self):
+        return self.t
+
+
+class TestRateLimit(unittest.TestCase):
+    def test_parse_rate_limit_and_retry_delay(self):
+        error = Exception(ERR_429)
+        self.assertTrue(M.is_rate_limit_error(error))
+        self.assertAlmostEqual(M.retry_after_seconds(error), 56.528, places=2)
+        self.assertEqual(M.retry_after_seconds(Exception("'retryDelay': '55s'")), 56.0)
+        self.assertEqual(M.retry_after_seconds(Exception("429 without retry info")), 61.0)
+        self.assertFalse(M.is_rate_limit_error(Exception("connection failed")))
+
+    def test_sliding_window_reserves_per_negotiation(self):
+        clock = FakeClock()
+        limiter = M.RateLimiter(6, clock=clock)
+        self.assertTrue(limiter.try_reserve())
+        self.assertTrue(limiter.try_reserve())
+        self.assertFalse(limiter.try_reserve())
+        clock.t += 59.0
+        self.assertFalse(limiter.try_reserve())
+        clock.t += 1.5
+        self.assertTrue(limiter.try_reserve())
+
+    def test_followup_phases_use_reserved_slots(self):
+        clock, calls = FakeClock(), []
+        limiter = M.RateLimiter(3, clock=clock)
+        complete = M.rate_limited(lambda prompt: calls.append(prompt) or "ok", limiter)
+        complete("Fase: propose. x")
+        complete("Fase: respond. x")
+        complete("Fase: confirm. x")
+        self.assertEqual(len(calls), 3)
+        with self.assertRaises(M.BackendBusy):
+            complete("Fase: propose. x")
+        self.assertEqual(len(calls), 3)
+
+    def test_429_blocks_until_retry_time(self):
+        clock, calls = FakeClock(), []
+
+        def api(prompt):
+            calls.append(prompt)
+            raise Exception(ERR_429)
+
+        complete = M.rate_limited(api, M.RateLimiter(15, clock=clock))
+        with self.assertRaises(M.BackendBusy):
+            complete("Fase: propose. x")
+        with self.assertRaises(M.BackendBusy):
+            complete("Fase: propose. x")
+        self.assertEqual(len(calls), 1)
+        clock.t += 57.0
+        with self.assertRaises(M.BackendBusy):
+            complete("Fase: propose. x")
+        self.assertEqual(len(calls), 2)
+
+    def test_non_rate_limit_errors_propagate(self):
+        complete = M.rate_limited(
+            lambda prompt: (_ for _ in ()).throw(RuntimeError("connection failed")),
+            M.RateLimiter(15),
+        )
+        with self.assertRaises(RuntimeError):
+            complete("Fase: propose. x")
+
+    def test_429_does_not_count_as_backend_failure(self):
+        clock = FakeClock()
+        backend = M.LLMBackend(
+            M.rate_limited(lambda prompt: (_ for _ in ()).throw(Exception(ERR_429)),
+                           M.RateLimiter(15, clock=clock)),
+            max_failures=2,
+        )
+        ctx = {"phase": "propose", "round": 1, "cells": [[3, 4]], "initiator": 0, "responder": 1,
+               "agents": {}, "options": {}, "proposal": None, "original": None}
+        for _ in range(2):
+            with self.assertRaises(M.BackendBusy):
+                backend.decide("propose", ctx)
+        self.assertEqual(backend.failures, 0)
+        self.assertFalse(backend.disabled)
+
+    def test_busy_falls_back_and_counts_limited_negotiation(self):
+        clock = FakeClock()
+        backend = M.LLMBackend(
+            M.rate_limited(lambda prompt: (_ for _ in ()).throw(Exception(ERR_429)),
+                           M.RateLimiter(15, clock=clock)),
+            max_failures=2,
+        )
+        system = M.MultiAgentSystem(M.HYBRID, backend=backend)
+        system.plan_turn(SAMA, make_env())
+        self.assertEqual((system.metrics.fallbacks, system.metrics.busy), (1, 1))
+        self.assertEqual(backend.failures, 0)
+        self.assertFalse(backend.disabled)
+        self.assertEqual(system.blocked_for(0) | system.blocked_for(1), frozenset())
+
+    def test_llm_can_resume_after_retry_window(self):
+        clock = FakeClock()
+        limited = {"value": True}
+
+        def api(prompt):
+            if limited["value"]:
+                raise Exception(ERR_429)
+            phase = "propose" if "Fase: propose" in prompt else "respond"
+            perf = "PROPOSE" if phase == "propose" else "ACCEPT"
+            return '{"performative": "%s", "leader": 0, "reason": "ok"}' % perf
+
+        backend = M.LLMBackend(M.rate_limited(api, M.RateLimiter(15, clock=clock)))
+        system = M.MultiAgentSystem(M.HYBRID, backend=backend)
+        system.plan_turn(SAMA, make_env(now=0))
+        self.assertEqual((system.metrics.agreements, system.metrics.busy), (0, 1))
+        limited["value"] = False
+        clock.t += 60.0
+        system.plan_turn(SAMA, make_env(now=M.PAIR_COOLDOWN + 1))
+        self.assertEqual(system.metrics.agreements, 1)
+
+
 @unittest.skipUnless(HAVE, "pygame tidak tersedia")
 class TestGameIntegration(unittest.TestCase):
     @classmethod

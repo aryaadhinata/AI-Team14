@@ -169,6 +169,8 @@ Pengaman risiko: maksimal **2 putaran**, anggaran waktu 50 ms per turn, maksimal
 
 Backend negosiasi default adalah `RuleBackend` (deterministik, offline). `LLMBackend(complete, timeout_s)` menerima fungsi `complete(prompt) -> str` buatan sendiri. Respons terlambat, bukan JSON, atau tidak valid memicu fallback; setelah 3 kegagalan beruntun backend LLM dimatikan otomatis.
 
+**Kuota API dan pembatas laju.** `python src/main_llm.py --backend gemini` (atau `claude`) memasang pembatas laju lokal dengan jendela geser 60 detik. Batas `--rpm` (bawaan 15; `0` mematikan pembatas) dihitung per negosiasi: tiap negosiasi mencadangkan 3 permintaan, jadi `--rpm 15` berarti maksimal 5 negosiasi per menit. Bila kuota lokal habis, negosiasi langsung fallback ke A* tanpa memanggil API. Respons HTTP 429 (`RESOURCE_EXHAUSTED`) menjadi `BackendBusy`: permintaan API berikutnya ditahan sampai waktu retry yang diminta API lewat, tanpa menghentikan game. Pembatasan lokal dan 429 tidak dihitung sebagai kegagalan LLM; panel B menunjukkan negosiasi yang dibatasi. Periksa batas akun di `aistudio.google.com/rate-limit`.
+
 ```python
 import mas
 game.mas.backend = mas.LLMBackend(lambda prompt: my_model(prompt), timeout_s=0.5)   # opsional

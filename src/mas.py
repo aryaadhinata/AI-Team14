@@ -28,6 +28,7 @@ Mitigasi risiko (coordination overhead & error propagation):
 """
 import json
 import math
+import re
 import time
 from collections import Counter, deque
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
@@ -197,6 +198,11 @@ class BackendTimeout(BackendError):
     pass
 
 
+class BackendBusy(BackendError):
+    """Backend sedang dibatasi laju / kuota (mis. HTTP 429). Negosiasi fallback ke A*,
+    tetapi tidak dihitung sebagai kegagalan LLM."""
+
+
 class RuleBackend:
     """Negosiasi berbasis aturan (deterministik, offline). Tiga fase:
        propose : inisiator mengusulkan dirinya menyeberang duluan (siapa cepat dia dulu)
@@ -266,6 +272,8 @@ class LLMBackend:
             except FutureTimeout:
                 raise BackendTimeout("LLM melewati %.2fs" % self.timeout_s)
             out = self._validate(phase, ctx, text)
+        except BackendBusy:
+            raise
         except BackendError:
             self._fail()
             raise
@@ -298,6 +306,79 @@ class LLMBackend:
 
 
 # ---------------------------------------------------------------------------
+# Pembatas laju untuk backend LLM (kuota API)
+# ---------------------------------------------------------------------------
+class RateLimiter:
+    """Pembatas laju lokal berjendela geser 60 detik. Jika kuota tidak cukup,
+    negosiasi langsung fallback ke A* tanpa memanggil API."""
+
+    def __init__(self, rpm, clock=time.monotonic, per_negotiation=3):
+        self.rpm, self.clock, self.per_negotiation = rpm, clock, per_negotiation
+        self._stamps = deque()
+        self._blocked_until = 0.0
+
+    def blocked_for(self):
+        """Sisa detik sampai kuota diperkirakan pulih setelah 429."""
+        return max(0.0, self._blocked_until - self.clock())
+
+    def try_reserve(self, n=None):
+        n = self.per_negotiation if n is None else n
+        now = self.clock()
+        if now < self._blocked_until:
+            return False
+        while self._stamps and now - self._stamps[0] >= 60.0:
+            self._stamps.popleft()
+        if len(self._stamps) + n > self.rpm:
+            return False
+        self._stamps.extend([now] * n)
+        return True
+
+    def block(self, seconds):
+        self._blocked_until = max(self._blocked_until, self.clock() + seconds)
+
+
+_RETRY_RE = re.compile(
+    r"retry in ([0-9]+(?:\.[0-9]+)?)s|retryDelay['\"]?\s*:\s*['\"]?([0-9]+(?:\.[0-9]+)?)s",
+    re.I,
+)
+
+
+def is_rate_limit_error(exc):
+    """True untuk HTTP 429, RESOURCE_EXHAUSTED (Gemini), atau RateLimitError (Anthropic)."""
+    text = str(exc)
+    return (getattr(exc, "status_code", None) == 429 or "429" in text
+            or "RESOURCE_EXHAUSTED" in text or type(exc).__name__ == "RateLimitError")
+
+
+def retry_after_seconds(exc, default=60.0, cap=300.0):
+    """Waktu tunggu yang diminta API; bila tidak ada, gunakan `default`."""
+    match = _RETRY_RE.search(str(exc))
+    seconds = float(next(group for group in match.groups() if group)) if match else default
+    return min(cap, seconds + 1.0)
+
+
+def rate_limited(complete, limiter):
+    """Bungkus `complete(prompt)->str` dengan pembatas laju dan penanganan 429."""
+    def wrapper(prompt):
+        wait = limiter.blocked_for()
+        if wait > 0:
+            raise BackendBusy("kuota API belum pulih, tunggu %.0fs" % wait)
+        if "Fase: propose" in prompt and not limiter.try_reserve():
+            raise BackendBusy("batas laju lokal %d permintaan/menit" % limiter.rpm)
+        try:
+            return complete(prompt)
+        except BackendError:
+            raise
+        except Exception as exc:
+            if is_rate_limit_error(exc):
+                seconds = retry_after_seconds(exc)
+                limiter.block(seconds)
+                raise BackendBusy("429 dari API, tunggu %.0fs" % seconds) from exc
+            raise
+    return wrapper
+
+
+# ---------------------------------------------------------------------------
 # Metrik eksperimen
 # ---------------------------------------------------------------------------
 @dataclass
@@ -309,15 +390,16 @@ class Metrics:
     swaps: int = 0              # leader berbeda dari usulan awal (FCFS)
     fallbacks: int = 0
     timeouts: int = 0
+    busy: int = 0               # dibatasi laju/kuota; bukan kegagalan LLM
     directives: int = 0
     detours: int = 0            # komitmen "memutar" yang dibuat
     sunk_entries: int = 0       # musuh masuk kayu tenggelam (jebakan biaya 5)
     sunk_turns: int = 0         # turn yang hilang karenanya (biaya - 1)
 
     def lines(self):
-        return ["negosiasi %d (rata2 %.1f putaran, maks %d) · sepakat %d · tukar %d · fallback %d · timeout %d"
+        return ["negosiasi %d (rata2 %.1f putaran, maks %d) · sepakat %d · tukar %d · fallback %d · timeout %d · dibatasi %d"
                 % (self.negotiations, (self.rounds_total / self.negotiations) if self.negotiations else 0.0,
-                   self.max_rounds, self.agreements, self.swaps, self.fallbacks, self.timeouts),
+                   self.max_rounds, self.agreements, self.swaps, self.fallbacks, self.timeouts, self.busy),
                 "direktif %d · komitmen memutar %d · JEBAKAN kayu tenggelam %d (hilang %d turn)"
                 % (self.directives, self.detours, self.sunk_entries, self.sunk_turns)]
 
@@ -537,6 +619,8 @@ class MultiAgentSystem:
         m.max_rounds = max(m.max_rounds, rounds)
         if isinstance(exc, BackendTimeout):
             m.timeouts += 1
+        elif isinstance(exc, BackendBusy):
+            m.busy += 1
         self._cool[(c.a, c.b)] = now + PAIR_COOLDOWN
         self.board.post(now, thread, rounds, ORCH, "ALL", FALLBACK, reason=str(exc))
 

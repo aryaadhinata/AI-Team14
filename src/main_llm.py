@@ -12,6 +12,7 @@ main_llm.py - jalankan game dengan backend negosiasi musuh berbasis LLM (Claude)
     python src/main_llm.py --backend rule           # RuleBackend bawaan (tanpa LLM)
     python src/main_llm.py --model claude-sonnet-5-5 --timeout 4
     python src/main_llm.py --backend gemini --model gemini-3.5-flash-lite
+    python src/main_llm.py --backend gemini --timeout 10 --demo   # semua musuh di seberang sungai: negosiasi cepat terpicu
 
 LLM HANYA dipanggil bila dua musuh bertabrakan di kayu yang sama DAN mode musuh = Hybrid
 (tombol M). Tekan B untuk melihat papan pesan; baris pertama menampilkan 'backend: llm' atau
@@ -20,7 +21,9 @@ LLM HANYA dipanggil bila dua musuh bertabrakan di kayu yang sama DAN mode musuh 
 import argparse
 import json
 import os
+import random
 import sys
+import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
@@ -90,6 +93,52 @@ def fake_complete(prompt):
     return json.dumps({"performative": perf, "leader": data["initiator"], "reason": "fake"})
 
 
+def logged(complete, label):
+    """Bungkus complete() agar tiap panggilan LLM dicatat di terminal (fase, durasi, hasil).
+    Durasi dicatat sampai panggilan SELESAI, juga bila game sudah menyerah karena timeout."""
+    def wrapper(prompt):
+        phase = prompt.split("Fase: ")[1].split(".")[0] if "Fase: " in prompt else "?"
+        t0 = time.perf_counter()
+        try:
+            out = complete(prompt)
+        except Exception as exc:
+            print("[LLM %s] fase=%s GAGAL setelah %.2fs: %s" % (label, phase, time.perf_counter() - t0, exc), flush=True)
+            raise
+        print("[LLM %s] fase=%s %.2fs -> %s" % (label, phase, time.perf_counter() - t0,
+                                                 " ".join(str(out).split())[:110]), flush=True)
+        return out
+    return wrapper
+
+
+def place_bank(g, rng):
+    """Pindahkan semua musuh ke tepi kanan peta (seberang sungai dari pemain) supaya mereka
+    berebut kayu/batu. Sama dengan skenario 'bank' di run_mas_experiments.py."""
+    import game
+    taken = []
+    for e in g.enemies:
+        for _ in range(500):
+            r, c = rng.randint(1, game.ROWS - 2), rng.randint(game.COLS - 8, game.COLS - 2)
+            pos = game.nearest_passable_cell(g.passable, r, c)
+            if g._spawnable(pos) and all(abs(pos[0] - q[0]) + abs(pos[1] - q[1]) >= 3 for q in taken):
+                e["pos"] = pos
+                e["wait"] = 0
+                taken.append(pos)
+                break
+
+
+def enable_demo(g):
+    """Mode demo: tiap peta baru (juga tombol N) menaruh semua musuh di seberang sungai."""
+    rng = random.Random()
+    original_new_map = g.new_map
+
+    def new_map():
+        original_new_map()
+        place_bank(g, rng)
+
+    g.new_map = new_map
+    place_bank(g, rng)
+
+
 def build_backend(args):
     if args.backend == "rule":
         return mas.RuleBackend()
@@ -99,6 +148,8 @@ def build_backend(args):
         complete = make_gemini_complete(args.model or DEFAULT_MODELS["gemini"], args.timeout)
     else:
         complete = make_claude_complete(args.model or DEFAULT_MODELS["claude"], args.timeout)
+    if not args.quiet:
+        complete = logged(complete, args.backend)
     return mas.LLMBackend(complete, timeout_s=args.timeout, max_failures=args.max_failures)
 
 
@@ -126,6 +177,9 @@ def main():
     ap.add_argument("--max-failures", type=int, default=3, help="gagal beruntun sebelum LLM dimatikan")
     ap.add_argument("--mode", choices=mas.MODES, default=mas.HYBRID, help="mode musuh awal")
     ap.add_argument("--check", action="store_true", help="uji satu panggilan lalu keluar")
+    ap.add_argument("--demo", action="store_true",
+                    help="taruh semua musuh di seberang sungai agar negosiasi cepat terpicu")
+    ap.add_argument("--quiet", action="store_true", help="jangan cetak log tiap panggilan LLM")
     args = ap.parse_args()
 
     backend = build_backend(args)
@@ -137,6 +191,10 @@ def main():
     g = game.Game()
     g.mas.backend = backend
     g.mas.set_mode(args.mode)
+    if args.demo:
+        enable_demo(g)
+        print("DEMO: musuh di seberang sungai. Diam di sisi kiri dan tekan SPACE berulang kali untuk "
+              "melewati turn; tekan B untuk papan pesan, N untuk peta baru.")
     print("Backend negosiasi: %s | mode musuh: %s" % (backend.name, mas.MODE_LABELS[g.mas.mode]))
     g.run()
 

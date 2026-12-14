@@ -541,7 +541,7 @@ class MultiAgentSystem:
         self.board.post(now, thread, rounds, ORCH, "ALL", FALLBACK, reason=str(exc))
 
     # ---- tampilan ----
-    def summary_lines(self, n_msgs=8):
+    def summary_lines(self, n_msgs=5):
         out = [("Mode: %s · backend: %s · pesan: %d" % (MODE_LABELS[self.mode], self.backend.name, self.board.total), "acc")]
         out += [(ln, "txt") for ln in self.metrics.lines()]
         msgs = self.board.recent(n_msgs)
@@ -550,4 +550,11 @@ class MultiAgentSystem:
         for msg in msgs:
             out.append((msg.short(self.names)[:84], "good" if msg.kind in (COMMIT, ACCEPT) else
                         "bad" if msg.kind in (FALLBACK, REJECT) else "dim"))
+        withr = [m for m in self.board.recent(BOARD_CAPACITY)
+                 if m.kind in (PROPOSE, ACCEPT, COUNTER, REJECT) and m.body.get("reason")][-3:]
+        if withr:             # jawaban backend (teks bebas bila LLM; kalimat tetap bila RuleBackend)
+            out.append(("Alasan terakhir dari backend '%s':" % self.backend.name, "acc"))
+            for m in withr:
+                who = self.names.get(m.sender, "E%s" % m.sender) if isinstance(m.sender, int) else str(m.sender)
+                out.append(("  %s (%s): %s" % (who[:10], m.kind, m.body["reason"]), "txt"))
         return out

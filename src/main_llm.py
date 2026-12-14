@@ -13,6 +13,8 @@ main_llm.py - jalankan game dengan backend negosiasi musuh berbasis LLM (Claude)
     python src/main_llm.py --model claude-sonnet-5-5 --timeout 4
     python src/main_llm.py --backend gemini --model gemini-3.5-flash-lite
     python src/main_llm.py --backend gemini --timeout 10 --demo   # semua musuh di seberang sungai: negosiasi cepat terpicu
+    python src/main_llm.py --backend gemini --trace bukti.jsonl   # simpan prompt + jawaban mentah tiap panggilan
+    python src/main_llm.py --backend gemini --style "tulis alasan dalam bahasa Inggris, awali dengan kata AHOY"
 
 LLM HANYA dipanggil bila dua musuh bertabrakan di kayu yang sama DAN mode musuh = Hybrid
 (tombol M). Tekan B untuk melihat papan pesan; baris pertama menampilkan 'backend: llm' atau
@@ -93,19 +95,30 @@ def fake_complete(prompt):
     return json.dumps({"performative": perf, "leader": data["initiator"], "reason": "fake"})
 
 
-def logged(complete, label):
+def logged(complete, label, trace_path=None, verbose=True):
     """Bungkus complete() agar tiap panggilan LLM dicatat di terminal (fase, durasi, hasil).
     Durasi dicatat sampai panggilan SELESAI, juga bila game sudah menyerah karena timeout."""
+    def trace(**row):
+        if trace_path:                       # jejak audit: satu baris JSON per panggilan
+            row["waktu"] = time.strftime("%Y-%m-%d %H:%M:%S")
+            with open(trace_path, "a", encoding="utf-8") as f:
+                f.write(json.dumps(row, ensure_ascii=False) + "\n")
+
     def wrapper(prompt):
         phase = prompt.split("Fase: ")[1].split(".")[0] if "Fase: " in prompt else "?"
         t0 = time.perf_counter()
         try:
             out = complete(prompt)
         except Exception as exc:
-            print("[LLM %s] fase=%s GAGAL setelah %.2fs: %s" % (label, phase, time.perf_counter() - t0, exc), flush=True)
+            dt = time.perf_counter() - t0
+            if verbose:
+                print("[LLM %s] fase=%s GAGAL setelah %.2fs: %s" % (label, phase, dt, exc), flush=True)
+            trace(backend=label, fase=phase, detik=round(dt, 3), ok=False, error=str(exc), prompt=prompt)
             raise
-        print("[LLM %s] fase=%s %.2fs -> %s" % (label, phase, time.perf_counter() - t0,
-                                                 " ".join(str(out).split())[:110]), flush=True)
+        dt = time.perf_counter() - t0
+        if verbose:
+            print("[LLM %s] fase=%s %.2fs -> %s" % (label, phase, dt, " ".join(str(out).split())[:110]), flush=True)
+        trace(backend=label, fase=phase, detik=round(dt, 3), ok=True, prompt=prompt, jawaban_mentah=out)
         return out
     return wrapper
 
@@ -148,8 +161,8 @@ def build_backend(args):
         complete = make_gemini_complete(args.model or DEFAULT_MODELS["gemini"], args.timeout)
     else:
         complete = make_claude_complete(args.model or DEFAULT_MODELS["claude"], args.timeout)
-    if not args.quiet:
-        complete = logged(complete, args.backend)
+    if args.backend != "rule" and (not args.quiet or args.trace):
+        complete = logged(complete, args.backend, args.trace, verbose=not args.quiet)
     return mas.LLMBackend(complete, timeout_s=args.timeout, max_failures=args.max_failures)
 
 
@@ -180,7 +193,12 @@ def main():
     ap.add_argument("--demo", action="store_true",
                     help="taruh semua musuh di seberang sungai agar negosiasi cepat terpicu")
     ap.add_argument("--quiet", action="store_true", help="jangan cetak log tiap panggilan LLM")
+    ap.add_argument("--trace", metavar="FILE", help="simpan prompt dan jawaban mentah tiap panggilan (JSONL)")
+    ap.add_argument("--style", help="instruksi gaya tambahan untuk kolom 'reason' (untuk membuktikan keluaran dari LLM)")
     args = ap.parse_args()
+    if args.style:
+        global SYSTEM_PROMPT
+        SYSTEM_PROMPT += " Aturan tambahan untuk kolom reason: " + args.style
 
     backend = build_backend(args)
     if args.check:

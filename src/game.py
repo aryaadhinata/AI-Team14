@@ -1894,8 +1894,22 @@ class Game:
         colors = {"txt": (235, 244, 230), "dim": (150, 168, 145), "acc": (255, 220, 110),
                 "good": (130, 230, 150), "bad": (255, 140, 110)}
         pad, lh = 12, 17
-        w = min(MAP_W - 24, max(430, max(self.font_small.size(t)[0] for t, _ in info["lines"]) + 2 * pad))
-        h = pad * 2 + 24 + lh * len(info["lines"]) + 16
+        max_w = MAP_W - 24 - 2 * pad
+        lines = []
+        for text, ck in info["lines"]:          # bungkus baris panjang (tanpa memotong teks)
+            indent = ""
+            while self.font_small.size(indent + text)[0] > max_w:
+                cut = len(text)
+                while cut > 1 and self.font_small.size(indent + text[:cut])[0] > max_w:
+                    cut -= 1
+                sp = text.rfind(" ", 0, cut)
+                cut = sp if sp > 0 else cut
+                lines.append((indent + text[:cut].rstrip(), ck))
+                text = text[cut:].lstrip()
+                indent = "    "
+            lines.append((indent + text, ck))
+        w = min(MAP_W - 24, max(430, max(self.font_small.size(t)[0] for t, _ in lines) + 2 * pad))
+        h = pad * 2 + 24 + lh * len(lines) + 16
         x, y = 12, SCREEN_H - h - 12
         box = pygame.Surface((w, h), pygame.SRCALPHA)
         box.fill((22, 34, 26, 238))
@@ -1904,7 +1918,7 @@ class Game:
         cx, cy = x + pad, y + pad
         self.screen.blit(self.font_bold.render(info["title"], True, colors["acc"]), (cx, cy))
         cy += 24
-        for text, ck in info["lines"]:
+        for text, ck in lines:
             self.screen.blit(self.font_small.render(text, True, colors[ck]), (cx, cy))
             cy += lh
         self.screen.blit(self.font_tiny.render("X: tutup panel", True, colors["dim"]), (cx, cy + 2))

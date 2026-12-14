@@ -294,7 +294,7 @@ class LLMBackend:
             raise BackendError("performatif %r tidak boleh di fase %s" % (perf, phase))
         if leader not in (ctx["initiator"], ctx["responder"]):
             raise BackendError("leader %r bukan peserta negosiasi" % leader)
-        return {"performative": perf, "leader": leader, "reason": str(data.get("reason", ""))[:80]}
+        return {"performative": perf, "leader": leader, "reason": str(data.get("reason", ""))[:200]}
 
 
 # ---------------------------------------------------------------------------
@@ -548,7 +548,7 @@ class MultiAgentSystem:
         if not msgs:
             out.append(("(papan pesan kosong — M: ganti mode)", "dim"))
         for msg in msgs:
-            out.append((msg.short(self.names)[:84], "good" if msg.kind in (COMMIT, ACCEPT) else
+            out.append((msg.short(self.names), "good" if msg.kind in (COMMIT, ACCEPT) else
                         "bad" if msg.kind in (FALLBACK, REJECT) else "dim"))
         withr = [m for m in self.board.recent(BOARD_CAPACITY)
                  if m.kind in (PROPOSE, ACCEPT, COUNTER, REJECT) and m.body.get("reason")][-3:]

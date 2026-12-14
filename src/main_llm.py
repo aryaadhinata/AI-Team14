@@ -117,7 +117,7 @@ def logged(complete, label, trace_path=None, verbose=True):
             raise
         dt = time.perf_counter() - t0
         if verbose:
-            print("[LLM %s] fase=%s %.2fs -> %s" % (label, phase, dt, " ".join(str(out).split())[:110]), flush=True)
+            print("[LLM %s] fase=%s %.2fs -> %s" % (label, phase, dt, " ".join(str(out).split())), flush=True)
         trace(backend=label, fase=phase, detik=round(dt, 3), ok=True, prompt=prompt, jawaban_mentah=out)
         return out
     return wrapper

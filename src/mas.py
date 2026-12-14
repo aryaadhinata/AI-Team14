@@ -75,7 +75,9 @@ class Message:
     body: dict = field(default_factory=dict)
 
     def short(self, names=None):
+        """Format pesan untuk ditampilkan sebagai satu baris pada papan."""
         def who(x):
+            """Ubah ID pengirim atau penerima menjadi nama tampilan."""
             if isinstance(x, int):
                 return (names or {}).get(x, "E%d" % x)
             return str(x)
@@ -96,11 +98,13 @@ class MessageBoard:
     """Papan pesan bersama: semua agent & Orchestrator membaca/menulis di sini."""
 
     def __init__(self, capacity=BOARD_CAPACITY):
+        """Siapkan buffer pesan dengan kapasitas maksimum."""
         self._msgs = deque(maxlen=capacity)
         self.total = 0
         self.by_kind = Counter()
 
     def post(self, turn, thread, rnd, sender, to, kind, **body):
+        """Tambahkan pesan baru dan perbarui penghitung total serta jenisnya."""
         m = Message(turn, thread, rnd, sender, to, kind, body)
         self._msgs.append(m)
         self.total += 1
@@ -108,12 +112,15 @@ class MessageBoard:
         return m
 
     def recent(self, n=8):
+        """Ambil paling banyak `n` pesan terbaru."""
         return list(self._msgs)[-n:]
 
     def thread(self, thread_id):
+        """Ambil semua pesan yang termasuk dalam thread tertentu."""
         return [m for m in self._msgs if m.thread == thread_id]
 
     def clear(self):
+        """Kosongkan pesan dan seluruh penghitung papan."""
         self._msgs.clear()
         self.total = 0
         self.by_kind.clear()
@@ -165,6 +172,7 @@ class Conflict:
     names: dict
 
     def detour_pen(self, i):
+        """Hitung tambahan biaya jika agent `i` memilih memutar."""
         return self.detour[i] - self.base[i]
 
     def yield_option(self, leader):
@@ -211,6 +219,7 @@ class RuleBackend:
     name = "rule"
 
     def decide(self, phase, ctx):
+        """Pilih usulan, respons, atau konfirmasi negosiasi memakai aturan tetap."""
         a, b, opts = ctx["initiator"], ctx["responder"], ctx["options"]
         if phase == "propose":
             return {"performative": PROPOSE, "leader": a,
@@ -254,6 +263,7 @@ class LLMBackend:
     name = "llm"
 
     def __init__(self, complete, timeout_s=0.5, max_failures=3, fallback=None):
+        """Siapkan pemanggil LLM, batas waktu, circuit breaker, dan backend fallback."""
         self.complete = complete
         self.timeout_s = timeout_s
         self.max_failures = max_failures
@@ -263,6 +273,7 @@ class LLMBackend:
         self._pool = ThreadPoolExecutor(max_workers=1)
 
     def decide(self, phase, ctx):
+        """Minta keputusan LLM, validasi hasil, dan catat kegagalan backend."""
         if self.disabled:
             return self.fallback.decide(phase, ctx)
         try:
@@ -284,12 +295,14 @@ class LLMBackend:
         return out
 
     def _fail(self):
+        """Tambah penghitung kegagalan dan nonaktifkan backend jika ambang tercapai."""
         self.failures += 1
         if self.failures >= self.max_failures:
             self.disabled = True
 
     @staticmethod
     def _validate(phase, ctx, text):
+        """Parse dan validasi JSON keputusan LLM untuk fase negosiasi aktif."""
         try:
             s = text.strip()
             if s.startswith("```"):
@@ -313,6 +326,7 @@ class RateLimiter:
     negosiasi langsung fallback ke A* tanpa memanggil API."""
 
     def __init__(self, rpm, clock=time.monotonic, per_negotiation=3):
+        """Siapkan kuota per menit, jam yang dapat diinjeksi, dan biaya per negosiasi."""
         self.rpm, self.clock, self.per_negotiation = rpm, clock, per_negotiation
         self._stamps = deque()
         self._blocked_until = 0.0
@@ -322,6 +336,7 @@ class RateLimiter:
         return max(0.0, self._blocked_until - self.clock())
 
     def try_reserve(self, n=None):
+        """Cadangkan slot permintaan jika kuota jendela 60 detik masih cukup."""
         n = self.per_negotiation if n is None else n
         now = self.clock()
         if now < self._blocked_until:
@@ -334,6 +349,7 @@ class RateLimiter:
         return True
 
     def block(self, seconds):
+        """Tahan permintaan baru sampai durasi tunggu yang diminta API berakhir."""
         self._blocked_until = max(self._blocked_until, self.clock() + seconds)
 
 
@@ -360,6 +376,7 @@ def retry_after_seconds(exc, default=60.0, cap=300.0):
 def rate_limited(complete, limiter):
     """Bungkus `complete(prompt)->str` dengan pembatas laju dan penanganan 429."""
     def wrapper(prompt):
+        """Tolak panggilan saat dibatasi, atau teruskan prompt ke backend."""
         wait = limiter.blocked_for()
         if wait > 0:
             raise BackendBusy("kuota API belum pulih, tunggu %.0fs" % wait)
@@ -383,6 +400,7 @@ def rate_limited(complete, limiter):
 # ---------------------------------------------------------------------------
 @dataclass
 class Metrics:
+    """Simpan penghitung negosiasi, fallback, keputusan, dan dampak perjalanan."""
     negotiations: int = 0
     rounds_total: int = 0
     max_rounds: int = 0
@@ -397,6 +415,7 @@ class Metrics:
     sunk_turns: int = 0         # turn yang hilang karenanya (biaya - 1)
 
     def lines(self):
+        """Ubah metrik saat ini menjadi baris ringkasan untuk panel game."""
         return ["negosiasi %d (rata2 %.1f putaran, maks %d) · sepakat %d · tukar %d · fallback %d · timeout %d · dibatasi %d"
                 % (self.negotiations, (self.rounds_total / self.negotiations) if self.negotiations else 0.0,
                    self.max_rounds, self.agreements, self.swaps, self.fallbacks, self.timeouts, self.busy),
@@ -409,6 +428,7 @@ class Metrics:
 # ---------------------------------------------------------------------------
 class MultiAgentSystem:
     def __init__(self, mode=INDEPENDENT, backend=None, clock=time.perf_counter):
+        """Inisialisasi orchestrator, backend, papan pesan, dan state koordinasi."""
         self.mode = mode
         self.backend = backend or RuleBackend()
         self.clock = clock
@@ -421,12 +441,14 @@ class MultiAgentSystem:
 
     # ---- kontrol ----
     def set_mode(self, mode):
+        """Ganti mode koordinasi dan reset state agar metrik tidak tercampur."""
         if mode not in MODES:
             raise ValueError("mode tidak dikenal: %r" % (mode,))
         self.mode = mode
         self.reset()          # papan & metrik per mode, agar panel/angka perbandingan tidak tercampur
 
     def cycle_mode(self):
+        """Pindah ke mode berikutnya dalam urutan mode yang tersedia."""
         self.set_mode(MODES[(MODES.index(self.mode) + 1) % len(MODES)])
         return self.mode
 
@@ -483,6 +505,7 @@ class MultiAgentSystem:
 
     # ---- deteksi konflik ----
     def _detect(self, live, paths, env, now):
+        """Temukan pasangan agent yang memperebutkan kayu pada waktu berdekatan."""
         etas = {v.idx: arrival_turns(paths[v.idx][0], v.wait, env.turn_cost) for v in live}
         by_idx = {v.idx: v for v in live}
         goal = env.goal()
@@ -515,11 +538,13 @@ class MultiAgentSystem:
         return out
 
     def _pair_busy(self, i, j, now):
+        """Periksa apakah pasangan agent sedang cooldown atau masih punya komitmen."""
         if self._cool.get((min(i, j), max(i, j)), -1) >= now:
             return True
         return any({cm.leader, cm.yielder} == {i, j} for cm in self.commitments)
 
     def _expire(self, views, paths, env, now):
+        """Hapus komitmen yang kedaluwarsa, tidak relevan, atau sudah terpenuhi."""
         alive = {v.idx for v in views}
         keep = []
         for cm in self.commitments:
@@ -561,6 +586,7 @@ class MultiAgentSystem:
 
     # ---- Negosiasi (HYBRID) ----
     def _ctx(self, c, phase, rnd, proposal=None, original=None):
+        """Susun konteks konflik dalam format yang dipakai backend negosiasi."""
         agents = {}
         for i in (c.a, c.b):
             d = c.detour[i]
@@ -573,6 +599,7 @@ class MultiAgentSystem:
                 "agents": agents, "options": opts, "proposal": proposal, "original": original}
 
     def _negotiate(self, c, now):
+        """Jalankan negosiasi bounded dan buat komitmen atau fallback untuk konflik."""
         m, thread = self.metrics, "n%d:%dv%d" % (now, c.a, c.b)
         m.negotiations += 1
         rounds = 1
@@ -613,6 +640,7 @@ class MultiAgentSystem:
             m.detours += 1
 
     def _fallback(self, c, thread, now, rounds, exc):
+        """Catat kegagalan negosiasi, cooldown pasangan, dan pesan fallback A*."""
         m = self.metrics
         m.fallbacks += 1
         m.rounds_total += rounds
@@ -626,6 +654,7 @@ class MultiAgentSystem:
 
     # ---- tampilan ----
     def summary_lines(self, n_msgs=5):
+        """Bangun daftar teks dan warna untuk panel status multi-agent."""
         out = [("Mode: %s · backend: %s · pesan: %d" % (MODE_LABELS[self.mode], self.backend.name, self.board.total), "acc")]
         out += [(ln, "txt") for ln in self.metrics.lines()]
         msgs = self.board.recent(n_msgs)
